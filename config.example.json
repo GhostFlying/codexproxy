@@ -1,0 +1,58 @@
+{
+  "debug": true,
+  "proxyMode": "forward",
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "bridgeStatePath": "/tmp/codexproxy-responses-ws-state.json",
+  "bridgeStateMaxEntries": 512,
+  "mitm": {
+    "enabled": true,
+    "hosts": [
+      "chatgpt.com",
+      "*.chatgpt.com",
+      "api.openai.com"
+    ],
+    "caCertPath": "/tmp/codexproxy-ca/cert.pem",
+    "caKeyPath": "/tmp/codexproxy-ca/key.pem",
+    "organization": "codexproxy Local MITM CA"
+  },
+  "routes": [
+    {
+      "hosts": [
+        "chatgpt.com"
+      ],
+      "prefix": "/backend-api/codex/responses",
+      "rewritePrefixTo": "/v1/responses",
+      "target": "https://your-remote-axonhub.example.com",
+      "authMode": "override",
+      "upstreamApiKey": "AXONHUB_RESPONSES_KEY",
+      "allowWebsocket": true,
+      "bridgeWebsocketToHttp": true,
+      "stripHeaders": [
+        "Chatgpt-Account-Id"
+      ],
+      "decodeRequestCompression": true
+    },
+    {
+      "hosts": [
+        "api.openai.com"
+      ],
+      "prefix": "/v1/responses",
+      "rewritePrefixTo": "/v1/responses",
+      "target": "https://your-remote-axonhub.example.com",
+      "authMode": "override",
+      "upstreamApiKey": "AXONHUB_RESPONSES_KEY",
+      "allowWebsocket": true,
+      "bridgeWebsocketToHttp": true,
+      "stripHeaders": [
+        "Chatgpt-Account-Id"
+      ],
+      "decodeRequestCompression": true
+    }
+  ],
+  "forwardHeaders": [
+    "*"
+  ]
+}
