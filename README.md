@@ -188,18 +188,20 @@ export ALL_PROXY=http://127.0.0.1:8787
 当前版本已经支持针对 `Responses` 的本地桥接：
 
 1. 本地接受客户端发来的 `response.create` WebSocket 消息。
-2. 去掉 WebSocket 包装层，转成上游 `POST /v1/responses`。
-3. 强制 `stream=true`，读取上游 `text/event-stream`。
-4. 将每条 SSE `data:` 事件原样写回客户端 WebSocket。
-5. 如果上游返回普通 JSON，则包装成一条 `response.completed` 事件回给客户端。
+2. 支持在流式 turn 进行中接收 `response.cancel`，并中止当前上游 HTTP/SSE 请求。
+3. 去掉 WebSocket 包装层，转成上游 `POST /v1/responses`。
+4. 强制 `stream=true`，读取上游 `text/event-stream`。
+5. 将每条 SSE `data:` 事件原样写回客户端 WebSocket。
+6. 如果上游返回普通 JSON，则包装成一条 `response.completed` 事件回给客户端。
+7. 自动补齐 `OpenAI-Beta: responses=experimental`，并保留 `/responses/*subpath`，例如 `/responses/compact`。
 
 这个桥接适合“客户端使用 Responses WebSocket，但上游只有 HTTP/SSE”的场景。
 
 当前限制：
 
-- 只支持 `response.create`
 - 不支持 `response.append`
 - 这是 `Responses WS -> HTTP/SSE` 适配，不是 `Realtime` 双向协议桥接
+- HTTP bridge 同一时刻只处理一个活动中的 response turn；如果客户端在上一个 turn 结束前再次发送 `response.create`，代理会返回本地 `error` 事件
 - 如果启用了 `dropPreviousResponseIdOnBridge`，多轮连续性会退化为“每个桥接 turn 独立请求”
 - `autoReferenceFunctionCallOutputOnBridge` 只能补格式引用，不能替代真正的上游会话状态
 

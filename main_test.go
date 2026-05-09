@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	coderws "github.com/coder/websocket"
 )
@@ -123,8 +124,46 @@ func TestNormalizeResponsesWebSocketPayload_FunctionCallOutputAddsCachedToolCall
 	if first["type"] != "function_call" || first["call_id"] != "call_1" {
 		t.Fatalf("input[0] = %#v, want cached function_call", first)
 	}
-	if second["type"] != "item_reference" || second["id"] != "call_1" {
-		t.Fatalf("input[1] = %#v, want item_reference call_1", second)
+	if second["type"] != "function_call_output" || second["call_id"] != "call_1" {
+		t.Fatalf("input[1] = %#v, want function_call_output call_1", second)
+	}
+}
+
+func TestNormalizeResponsesWebSocketPayload_FunctionCallOutputKeepsInlineToolCallWithoutItemReference(t *testing.T) {
+	route := compiledRoute{
+		BridgeWebsocketToHTTP: true,
+	}
+	applyBridgeRouteDefaults(&route, false, false)
+
+	prepared, err := normalizeResponsesWebSocketPayload([]byte(`{
+		"type":"response.create",
+		"model":"gpt-5.5",
+		"store":false,
+		"input":[
+			{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}","status":"completed"},
+			{"type":"function_call_output","call_id":"call_1","output":"ok"}
+		]
+	}`), route, &responsesWSBridgeState{})
+	if err != nil {
+		t.Fatalf("normalizeResponsesWebSocketPayload: %v", err)
+	}
+
+	var body map[string]any
+	if err := json.Unmarshal(prepared.Body, &body); err != nil {
+		t.Fatalf("unmarshal body: %v", err)
+	}
+	input := body["input"].([]any)
+	if len(input) != 2 {
+		t.Fatalf("input length = %d, want 2", len(input))
+	}
+	for i, item := range input {
+		itemMap, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("input[%d] should be object", i)
+		}
+		if itemMap["type"] == "item_reference" {
+			t.Fatalf("input[%d] = %#v, did not want item_reference when function_call is inline", i, itemMap)
+		}
 	}
 }
 
@@ -172,6 +211,36 @@ func TestNormalizeResponsesWebSocketPayload_ExplicitEmptyInputWithoutContinuatio
 	}
 	if event["type"] != "response.completed" {
 		t.Fatalf("synthetic event type = %v, want response.completed", event["type"])
+	}
+}
+
+func TestNormalizeResponsesWebSocketPayload_RejectsMessageIDPreviousResponseID(t *testing.T) {
+	route := compiledRoute{
+		BridgeWebsocketToHTTP: true,
+	}
+	applyBridgeRouteDefaults(&route, false, false)
+
+	_, err := normalizeResponsesWebSocketPayload([]byte(`{
+		"type":"response.create",
+		"model":"gpt-5.3-codex",
+		"previous_response_id":"msg_123",
+		"input":[{"type":"message","role":"user","content":"hello"}]
+	}`), route, &responsesWSBridgeState{})
+	if err == nil {
+		t.Fatalf("expected previous_response_id message id to be rejected")
+	}
+}
+
+func TestParseResponsesWebSocketClientMessage_ResponseCancelDoesNotRequireModel(t *testing.T) {
+	msg, err := parseResponsesWebSocketClientMessage([]byte(`{"type":"response.cancel","response_id":"resp_123"}`), compiledRoute{}, &responsesWSBridgeState{})
+	if err != nil {
+		t.Fatalf("parseResponsesWebSocketClientMessage: %v", err)
+	}
+	if msg.EventType != "response.cancel" {
+		t.Fatalf("event type = %q, want response.cancel", msg.EventType)
+	}
+	if msg.CancelResponseID != "resp_123" {
+		t.Fatalf("cancel response id = %q, want resp_123", msg.CancelResponseID)
 	}
 }
 
@@ -224,6 +293,29 @@ func TestPickRoute_MatchesHostPattern(t *testing.T) {
 	}
 }
 
+func TestBuildWebSocketBridgeHTTPRequest_PreservesResponsesSubpathAndAddsBetaHeader(t *testing.T) {
+	proxy := &ProxyServer{
+		forwardAll: true,
+	}
+	route := compiledRoute{
+		Prefix:          "/backend-api/codex/responses",
+		RewritePrefixTo: "/v1/responses",
+		Target:          mustParseURLForTest(t, "https://example.com"),
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://chatgpt.com/backend-api/codex/responses/compact", nil)
+
+	upstreamReq, err := proxy.buildWebSocketBridgeHTTPRequest(context.Background(), req, route, []byte(`{"model":"gpt-5.3-codex"}`))
+	if err != nil {
+		t.Fatalf("buildWebSocketBridgeHTTPRequest: %v", err)
+	}
+	if upstreamReq.URL.Path != "/v1/responses/compact" {
+		t.Fatalf("path = %q, want /v1/responses/compact", upstreamReq.URL.Path)
+	}
+	if got := upstreamReq.Header.Get("OpenAI-Beta"); got != "responses=experimental" {
+		t.Fatalf("OpenAI-Beta = %q, want responses=experimental", got)
+	}
+}
+
 func TestTargetURLFromForwardRequest_UsesAbsoluteFormTarget(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://api.openai.com/v1/models", nil)
 	target, err := targetURLFromForwardRequest(req, false)
@@ -261,6 +353,115 @@ func TestCaptureResponsesEvent_CapturesTopLevelResponseIDAndFunctionCallItem(t *
 	}
 }
 
+func TestCaptureResponsesEvent_CapturesTerminalResponseIDFromTopLevelID(t *testing.T) {
+	capture := newResponsesWSBridgeTurnCapture()
+
+	captureResponsesEvent(capture, []byte(`{
+		"type":"response.failed",
+		"id":"resp_failed_1",
+		"error":{"message":"boom"}
+	}`))
+
+	if capture.ResponseID != "resp_failed_1" {
+		t.Fatalf("capture.ResponseID = %q, want resp_failed_1", capture.ResponseID)
+	}
+	if capture.TerminalEventType != "response.failed" {
+		t.Fatalf("capture.TerminalEventType = %q, want response.failed", capture.TerminalEventType)
+	}
+}
+
+func TestResponsesWebSocketBridge_CancelCancelsUpstreamTurn(t *testing.T) {
+	upstreamCanceled := make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Fatalf("method = %s, want POST", r.Method)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatalf("response writer does not implement Flusher")
+		}
+		_, _ = w.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cancel_1\",\"model\":\"gpt-5.3-codex\"}}\n\n"))
+		flusher.Flush()
+		<-r.Context().Done()
+		select {
+		case upstreamCanceled <- struct{}{}:
+		default:
+		}
+	}))
+	defer upstream.Close()
+
+	route := compiledRoute{
+		Prefix:                "/v1/responses",
+		Target:                mustParseURLForTest(t, upstream.URL),
+		AllowWebsocket:        true,
+		BridgeWebsocketToHTTP: true,
+	}
+	applyBridgeRouteDefaults(&route, false, false)
+	proxy := &ProxyServer{
+		httpClient: upstream.Client(),
+		forwardAll: true,
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy.serveWithRoute(w, r, route)
+	}))
+	defer server.Close()
+
+	wsURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parse ws url: %v", err)
+	}
+	wsURL.Scheme = "ws"
+	wsURL.Path = "/v1/responses"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, _, err := coderws.Dial(ctx, wsURL.String(), nil)
+	if err != nil {
+		t.Fatalf("coderws.Dial: %v", err)
+	}
+	defer conn.Close(coderws.StatusNormalClosure, "")
+
+	if err := conn.Write(ctx, coderws.MessageText, []byte(`{
+		"type":"response.create",
+		"model":"gpt-5.3-codex",
+		"input":[{"type":"message","role":"user","content":"hello"}]
+	}`)); err != nil {
+		t.Fatalf("write response.create: %v", err)
+	}
+
+	_, firstEvent, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read first event: %v", err)
+	}
+	if got := payloadEventType(t, firstEvent); got != "response.created" {
+		t.Fatalf("first event type = %q, want response.created", got)
+	}
+
+	if err := conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.cancel","response_id":"resp_cancel_1"}`)); err != nil {
+		t.Fatalf("write response.cancel: %v", err)
+	}
+
+	_, cancelEvent, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read cancel event: %v", err)
+	}
+	if got := payloadEventType(t, cancelEvent); got != "response.cancelled" {
+		t.Fatalf("cancel event type = %q, want response.cancelled", got)
+	}
+	if got := payloadResponseID(t, cancelEvent); got != "resp_cancel_1" {
+		t.Fatalf("cancel event response id = %q, want resp_cancel_1", got)
+	}
+
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("upstream request was not canceled")
+	}
+}
+
 func TestExpandConfigPath_ExpandsTildeHome(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -291,4 +492,34 @@ func mustParseURLForTest(t *testing.T, raw string) *url.URL {
 		t.Fatalf("parse url: %v", err)
 	}
 	return parsed
+}
+
+func payloadEventType(t *testing.T, payload []byte) string {
+	t.Helper()
+	var event map[string]any
+	if err := json.Unmarshal(payload, &event); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	eventType, _ := event["type"].(string)
+	return eventType
+}
+
+func payloadResponseID(t *testing.T, payload []byte) string {
+	t.Helper()
+	var event map[string]any
+	if err := json.Unmarshal(payload, &event); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if response, ok := event["response"].(map[string]any); ok {
+		if id, ok := response["id"].(string); ok {
+			return id
+		}
+	}
+	if id, ok := event["response_id"].(string); ok {
+		return id
+	}
+	if id, ok := event["id"].(string); ok {
+		return id
+	}
+	return ""
 }

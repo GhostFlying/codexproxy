@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -109,6 +110,7 @@ type responsesWSBridgeState struct {
 
 type responsesWSBridgeTurnCapture struct {
 	ResponseID            string
+	TerminalEventType     string
 	FunctionCallsByCallID map[string]map[string]any
 	ReplayInput           []json.RawMessage
 	ReplayInputExists     bool
@@ -116,13 +118,31 @@ type responsesWSBridgeTurnCapture struct {
 
 type responsesWSBridgePreparedRequest struct {
 	Body              []byte
+	Model             string
 	ReplayInput       []json.RawMessage
 	ReplayInputExists bool
 	SyntheticResponse []byte
 }
 
+type responsesWSClientMessage struct {
+	EventType        string
+	CancelResponseID string
+	Prepared         *responsesWSBridgePreparedRequest
+}
+
+type responsesWSBridgeClientRead struct {
+	MessageType coderws.MessageType
+	Payload     []byte
+	Err         error
+}
+
 type wsFrameWriter interface {
 	Write(context.Context, coderws.MessageType, []byte) error
+}
+
+type lockedWSFrameWriter struct {
+	conn *coderws.Conn
+	mu   sync.Mutex
 }
 
 type responsesWSBridgeStore struct {
@@ -149,6 +169,20 @@ type mitmProxy struct {
 	certCache    map[string]*tls.Certificate
 	organization string
 	mu           sync.Mutex
+}
+
+var (
+	openAIResponseIDPattern = regexp.MustCompile(`^resp_[A-Za-z0-9_-]{1,256}$`)
+	openAIMessageIDPattern  = regexp.MustCompile(`^(msg|message|item|chatcmpl)_[A-Za-z0-9_-]{1,256}$`)
+)
+
+func (w *lockedWSFrameWriter) Write(ctx context.Context, msgType coderws.MessageType, payload []byte) error {
+	if w == nil || w.conn == nil {
+		return net.ErrClosed
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.conn.Write(ctx, msgType, payload)
 }
 
 func main() {
@@ -490,6 +524,7 @@ func (p *ProxyServer) proxyForRoute(route compiledRoute) *httputil.ReverseProxy 
 		stripHopByHopHeaders(req.Header)
 		applyAuthPolicy(req.Header, route)
 		stripConfiguredHeaders(req.Header, route.StripHeaders)
+		ensureResponsesV2RequestHeaders(req.Header, req.URL.Path)
 		if originalHost != "" {
 			req.Header.Set("X-Forwarded-Host", originalHost)
 		}
@@ -879,6 +914,23 @@ func requestPath(r *http.Request) string {
 	return r.URL.Path
 }
 
+func isResponsesV2Path(path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false
+	}
+	if path == "/responses" || strings.HasPrefix(path, "/responses/") {
+		return true
+	}
+	if path == "/v1/responses" || strings.HasPrefix(path, "/v1/responses/") {
+		return true
+	}
+	if path == "/backend-api/codex/responses" || strings.HasPrefix(path, "/backend-api/codex/responses/") {
+		return true
+	}
+	return false
+}
+
 func requestHost(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -970,51 +1022,187 @@ func (p *ProxyServer) handleResponsesWebSocketBridge(w http.ResponseWriter, r *h
 	}
 	defer wsConn.CloseNow()
 	wsConn.SetReadLimit(16 * 1024 * 1024)
+	wsWriter := &lockedWSFrameWriter{conn: wsConn}
 	state := &responsesWSBridgeState{
 		FunctionCallsByCallID: make(map[string]map[string]any),
 		store:                 p.bridgeState,
 	}
+	clientReads := make(chan responsesWSBridgeClientRead, 1)
+	go func() {
+		defer close(clientReads)
+		for {
+			msgType, payload, readErr := wsConn.Read(ctx)
+			clientReads <- responsesWSBridgeClientRead{
+				MessageType: msgType,
+				Payload:     payload,
+				Err:         readErr,
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+
+	type bridgeTurnResult struct {
+		Capture *responsesWSBridgeTurnCapture
+		Err     error
+	}
+
+	var (
+		activeTurnDone            chan bridgeTurnResult
+		activeTurnCancel          context.CancelFunc
+		activeTurnRequest         *responsesWSBridgePreparedRequest
+		activeTurnModel           string
+		activeTurnCancelRequested bool
+	)
 
 	for {
-		msgType, payload, err := wsConn.Read(ctx)
-		if err != nil {
-			if coderws.CloseStatus(err) != -1 && coderws.CloseStatus(err) != coderws.StatusNormalClosure {
-				p.debugf("websocket client read failed route=%s err=%v", route.Prefix, err)
+		select {
+		case read, ok := <-clientReads:
+			if !ok {
+				if activeTurnCancel != nil {
+					activeTurnCancel()
+				}
+				return
 			}
-			return
-		}
-		if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
-			_ = wsConn.Close(coderws.StatusPolicyViolation, "unsupported websocket message type")
-			return
-		}
+			if read.Err != nil {
+				if activeTurnCancel != nil {
+					activeTurnCancel()
+				}
+				if coderws.CloseStatus(read.Err) != -1 && coderws.CloseStatus(read.Err) != coderws.StatusNormalClosure {
+					p.debugf("websocket client read failed route=%s err=%v", route.Prefix, read.Err)
+				}
+				return
+			}
+			if read.MessageType != coderws.MessageText && read.MessageType != coderws.MessageBinary {
+				if activeTurnCancel != nil {
+					activeTurnCancel()
+				}
+				_ = wsConn.Close(coderws.StatusPolicyViolation, "unsupported websocket message type")
+				return
+			}
 
-		prepared, err := normalizeResponsesWebSocketPayload(payload, route, state)
-		if err != nil {
-			_ = wsConn.Close(coderws.StatusPolicyViolation, err.Error())
-			return
-		}
-		if len(prepared.SyntheticResponse) > 0 {
-			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			_ = wsConn.Write(writeCtx, coderws.MessageText, prepared.SyntheticResponse)
-			cancel()
-			continue
-		}
+			clientMessage, parseErr := parseResponsesWebSocketClientMessage(read.Payload, route, state)
+			if parseErr != nil {
+				if activeTurnCancel != nil {
+					activeTurnCancel()
+				}
+				_ = wsConn.Close(coderws.StatusPolicyViolation, parseErr.Error())
+				return
+			}
 
-		turnCapture, err := p.forwardResponsesWebSocketTurn(ctx, wsConn, r, route, prepared.Body)
-		if err != nil {
-			p.debugf("websocket bridge turn failed route=%s err=%v", route.Prefix, err)
-			errorFrame := buildWSUpstreamErrorFrame(http.StatusBadGateway, err.Error(), nil)
-			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			_ = wsConn.Write(writeCtx, coderws.MessageText, errorFrame)
-			cancel()
-			continue
+			switch clientMessage.EventType {
+			case "response.cancel":
+				if activeTurnCancel == nil {
+					if err := p.writeWSLocalErrorFrame(ctx, wsWriter, "response_cancel_without_active_turn", "no active response is in progress"); err != nil {
+						p.debugf("websocket local error write failed route=%s err=%v", route.Prefix, err)
+						return
+					}
+					continue
+				}
+				activeTurnCancelRequested = true
+				activeTurnCancel()
+			case "response.create":
+				if activeTurnCancel != nil {
+					if err := p.writeWSLocalErrorFrame(ctx, wsWriter, "response_already_in_progress", "a prior response is still streaming on this HTTP bridge"); err != nil {
+						p.debugf("websocket local error write failed route=%s err=%v", route.Prefix, err)
+						return
+					}
+					continue
+				}
+				prepared := clientMessage.Prepared
+				if prepared == nil {
+					if err := p.writeWSLocalErrorFrame(ctx, wsWriter, "invalid_request_error", "missing response.create payload"); err != nil {
+						p.debugf("websocket local error write failed route=%s err=%v", route.Prefix, err)
+						return
+					}
+					continue
+				}
+				if len(prepared.SyntheticResponse) > 0 {
+					writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					writeErr := wsWriter.Write(writeCtx, coderws.MessageText, prepared.SyntheticResponse)
+					cancel()
+					if writeErr != nil {
+						p.debugf("websocket synthetic response write failed route=%s err=%v", route.Prefix, writeErr)
+						return
+					}
+					turnCapture := newResponsesWSBridgeTurnCapture()
+					turnCapture.ReplayInput = cloneRawMessages(prepared.ReplayInput)
+					turnCapture.ReplayInputExists = prepared.ReplayInputExists
+					captureResponsesEvent(turnCapture, prepared.SyntheticResponse)
+					state.ApplyTurnCapture(turnCapture)
+					continue
+				}
+
+				turnCtx, turnCancel := context.WithCancel(ctx)
+				done := make(chan bridgeTurnResult, 1)
+				activeTurnDone = done
+				activeTurnCancel = turnCancel
+				activeTurnRequest = prepared
+				activeTurnModel = prepared.Model
+				activeTurnCancelRequested = false
+
+				go func(preparedRequest *responsesWSBridgePreparedRequest) {
+					turnCapture, turnErr := p.forwardResponsesWebSocketTurn(turnCtx, wsWriter, r, route, preparedRequest.Body)
+					done <- bridgeTurnResult{
+						Capture: turnCapture,
+						Err:     turnErr,
+					}
+				}(prepared)
+			default:
+				if err := p.writeWSLocalErrorFrame(ctx, wsWriter, "unsupported_websocket_request", "unsupported websocket request type"); err != nil {
+					p.debugf("websocket local error write failed route=%s err=%v", route.Prefix, err)
+					return
+				}
+			}
+		case result := <-activeTurnDone:
+			if activeTurnCancel != nil {
+				activeTurnCancel()
+			}
+			prepared := activeTurnRequest
+			cancelRequested := activeTurnCancelRequested
+			model := activeTurnModel
+			activeTurnDone = nil
+			activeTurnCancel = nil
+			activeTurnRequest = nil
+			activeTurnModel = ""
+			activeTurnCancelRequested = false
+
+			turnCapture := result.Capture
+			if turnCapture == nil {
+				turnCapture = newResponsesWSBridgeTurnCapture()
+			}
+
+			if cancelRequested && isBridgeCancellation(result.Err) {
+				if !hasResponsesWSTerminalEvent(turnCapture.TerminalEventType) {
+					cancelFrame := buildSyntheticCanceledResponsesEvent(turnCapture.ResponseID, model)
+					writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					writeErr := wsWriter.Write(writeCtx, coderws.MessageText, cancelFrame)
+					cancel()
+					if writeErr != nil {
+						p.debugf("websocket cancel response write failed route=%s err=%v", route.Prefix, writeErr)
+						return
+					}
+					captureResponsesEvent(turnCapture, cancelFrame)
+				}
+				continue
+			}
+
+			if result.Err != nil {
+				p.debugf("websocket bridge turn failed route=%s err=%v", route.Prefix, result.Err)
+				errorFrame := buildWSUpstreamErrorFrame(http.StatusBadGateway, result.Err.Error(), nil)
+				writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				_ = wsWriter.Write(writeCtx, coderws.MessageText, errorFrame)
+				cancel()
+				continue
+			}
+
+			if prepared != nil {
+				turnCapture.ReplayInput = cloneRawMessages(prepared.ReplayInput)
+				turnCapture.ReplayInputExists = prepared.ReplayInputExists
+			}
+			state.ApplyTurnCapture(turnCapture)
 		}
-		if turnCapture == nil {
-			turnCapture = newResponsesWSBridgeTurnCapture()
-		}
-		turnCapture.ReplayInput = prepared.ReplayInput
-		turnCapture.ReplayInputExists = prepared.ReplayInputExists
-		state.ApplyTurnCapture(turnCapture)
 	}
 }
 
@@ -1028,23 +1216,68 @@ func normalizeResponsesWebSocketPayload(payload []byte, route compiledRoute, sta
 	if err := json.Unmarshal(trimmed, &request); err != nil {
 		return nil, errors.New("invalid websocket request payload")
 	}
+	return normalizeResponsesWebSocketPayloadMap(request, route, state)
+}
 
+func parseResponsesWebSocketClientMessage(payload []byte, route compiledRoute, state *responsesWSBridgeState) (*responsesWSClientMessage, error) {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty websocket request payload")
+	}
+
+	var request map[string]any
+	if err := json.Unmarshal(trimmed, &request); err != nil {
+		return nil, errors.New("invalid websocket request payload")
+	}
+
+	eventType, _ := request["type"].(string)
+	switch strings.TrimSpace(eventType) {
+	case "", "response.create":
+		prepared, err := normalizeResponsesWebSocketPayloadMap(request, route, state)
+		if err != nil {
+			return nil, err
+		}
+		return &responsesWSClientMessage{
+			EventType: "response.create",
+			Prepared:  prepared,
+		}, nil
+	case "response.cancel":
+		responseID, _ := request["response_id"].(string)
+		return &responsesWSClientMessage{
+			EventType:        "response.cancel",
+			CancelResponseID: strings.TrimSpace(responseID),
+		}, nil
+	case "response.append":
+		return nil, errors.New("response.append is not supported in ws v2; use response.create with previous_response_id")
+	default:
+		return nil, fmt.Errorf("unsupported websocket request type: %s", eventType)
+	}
+}
+
+func normalizeResponsesWebSocketPayloadMap(request map[string]any, route compiledRoute, state *responsesWSBridgeState) (*responsesWSBridgePreparedRequest, error) {
 	eventType, _ := request["type"].(string)
 	switch strings.TrimSpace(eventType) {
 	case "", "response.create":
 		delete(request, "type")
 	case "response.append":
-		return nil, errors.New("response.append is not supported; use response.create with previous_response_id")
+		return nil, errors.New("response.append is not supported in ws v2; use response.create with previous_response_id")
 	default:
 		return nil, fmt.Errorf("unsupported websocket request type: %s", eventType)
 	}
-
 	if _, ok := request["model"]; !ok {
+		return nil, errors.New("model is required in response.create payload")
+	}
+	model, _ := request["model"].(string)
+	model = strings.TrimSpace(model)
+	if model == "" {
 		return nil, errors.New("model is required in response.create payload")
 	}
 
 	previousResponseID, _ := request["previous_response_id"].(string)
 	previousResponseID = strings.TrimSpace(previousResponseID)
+	if previousResponseID != "" && isOpenAIPreviousResponseIDLikelyMessageID(previousResponseID) {
+		return nil, errors.New("previous_response_id must be a response.id (resp_*), not a message id")
+	}
 	hadPreviousResponseID := previousResponseID != ""
 	if hadPreviousResponseID && state != nil {
 		state.HydrateFromStore(previousResponseID)
@@ -1063,6 +1296,9 @@ func normalizeResponsesWebSocketPayload(payload []byte, route compiledRoute, sta
 	}
 	if !hadPreviousResponseID && (!replayInputExists || len(replayInput) == 0) {
 		return &responsesWSBridgePreparedRequest{
+			Model:             model,
+			ReplayInput:       cloneRawMessages(replayInput),
+			ReplayInputExists: replayInputExists,
 			SyntheticResponse: buildSyntheticEmptyResponsesEvent(request),
 		}, nil
 	}
@@ -1082,6 +1318,7 @@ func normalizeResponsesWebSocketPayload(payload []byte, route compiledRoute, sta
 		return nil, errors.New("invalid websocket request payload")
 	}
 	return &responsesWSBridgePreparedRequest{
+		Model:             model,
 		Body:              body,
 		ReplayInput:       cloneRawMessages(replayInput),
 		ReplayInputExists: replayInputExists,
@@ -1102,6 +1339,28 @@ func buildSyntheticEmptyResponsesEvent(request map[string]any) []byte {
 			"object": "response",
 			"model":  model,
 			"status": "completed",
+			"output": []any{},
+		},
+	})
+	return frame
+}
+
+func buildSyntheticCanceledResponsesEvent(responseID string, model string) []byte {
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" {
+		responseID = fmt.Sprintf("resp_codexproxy_cancelled_%d", time.Now().UnixNano())
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = "unknown"
+	}
+	frame, _ := json.Marshal(map[string]any{
+		"type": "response.cancelled",
+		"response": map[string]any{
+			"id":     responseID,
+			"object": "response",
+			"model":  model,
+			"status": "cancelled",
 			"output": []any{},
 		},
 	})
@@ -1195,10 +1454,12 @@ func enrichFunctionCallOutputForHTTPBridge(request map[string]any, state *respon
 
 	prefixItems := make([]any, 0, len(callIDs)*2)
 	for _, callID := range callIDs {
-		if _, ok := hasToolCallContext[callID]; !ok {
-			if cached := state.LookupFunctionCall(callID); cached != nil {
-				prefixItems = append(prefixItems, cloneJSONMap(cached))
-			}
+		if _, ok := hasToolCallContext[callID]; ok {
+			continue
+		}
+		if cached := state.LookupFunctionCall(callID); cached != nil {
+			prefixItems = append(prefixItems, cloneJSONMap(cached))
+			continue
 		}
 		if _, ok := referencedIDs[callID]; ok {
 			continue
@@ -1295,6 +1556,7 @@ func (p *ProxyServer) buildWebSocketBridgeHTTPRequest(
 	stripWebSocketHeaders(headers)
 	applyAuthPolicy(headers, route)
 	stripConfiguredHeaders(headers, route.StripHeaders)
+	ensureResponsesV2RequestHeaders(headers, targetURL.Path)
 	headers.Set("Content-Type", "application/json")
 	headers.Set("Accept", "text/event-stream")
 	headers.Set("Content-Length", strconv.Itoa(len(body)))
@@ -1333,6 +1595,15 @@ func stripConfiguredHeaders(headers http.Header, names []string) {
 	}
 }
 
+func ensureResponsesV2RequestHeaders(headers http.Header, path string) {
+	if headers == nil || !isResponsesV2Path(path) {
+		return
+	}
+	if strings.TrimSpace(headers.Get("OpenAI-Beta")) == "" {
+		headers.Set("OpenAI-Beta", "responses=experimental")
+	}
+}
+
 func relaySSEToWebSocket(ctx context.Context, wsConn wsFrameWriter, body io.Reader) (*responsesWSBridgeTurnCapture, error) {
 	reader := bufio.NewReader(body)
 	var dataLines []string
@@ -1357,13 +1628,13 @@ func relaySSEToWebSocket(ctx context.Context, wsConn wsFrameWriter, body io.Read
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, err
+			return capture, err
 		}
 
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			if flushErr := flushEvent(); flushErr != nil {
-				return nil, flushErr
+				return capture, flushErr
 			}
 		} else if strings.HasPrefix(line, "data:") {
 			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
@@ -1371,7 +1642,7 @@ func relaySSEToWebSocket(ctx context.Context, wsConn wsFrameWriter, body io.Read
 
 		if errors.Is(err, io.EOF) {
 			if flushErr := flushEvent(); flushErr != nil {
-				return nil, flushErr
+				return capture, flushErr
 			}
 			return capture, nil
 		}
@@ -1411,6 +1682,13 @@ func (p *ProxyServer) writeWebSocketErrorFrame(ctx context.Context, wsConn wsFra
 	return wsConn.Write(writeCtx, coderws.MessageText, frame)
 }
 
+func (p *ProxyServer) writeWSLocalErrorFrame(ctx context.Context, wsConn wsFrameWriter, code string, message string) error {
+	frame := buildWSLocalErrorFrame(code, message)
+	writeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return wsConn.Write(writeCtx, coderws.MessageText, frame)
+}
+
 func buildWSUpstreamErrorFrame(statusCode int, fallbackMessage string, body []byte) []byte {
 	message := strings.TrimSpace(fallbackMessage)
 	if parsedMessage := extractErrorMessage(body); parsedMessage != "" {
@@ -1425,6 +1703,26 @@ func buildWSUpstreamErrorFrame(statusCode int, fallbackMessage string, body []by
 		"error": map[string]any{
 			"type":    "upstream_error",
 			"code":    strings.ToLower(strings.ReplaceAll(http.StatusText(statusCode), " ", "_")),
+			"message": message,
+		},
+	})
+	return frame
+}
+
+func buildWSLocalErrorFrame(code string, message string) []byte {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		code = "invalid_request_error"
+	}
+	message = strings.TrimSpace(message)
+	if message == "" {
+		message = "invalid websocket request"
+	}
+	frame, _ := json.Marshal(map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    "invalid_request_error",
+			"code":    code,
 			"message": message,
 		},
 	})
@@ -1562,6 +1860,40 @@ func rawItemsHavePrefix(items []json.RawMessage, prefix []json.RawMessage) bool 
 	return true
 }
 
+func hasResponsesWSTerminalEvent(eventType string) bool {
+	switch strings.TrimSpace(eventType) {
+	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBridgeCancellation(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func classifyOpenAIPreviousResponseIDKind(id string) string {
+	trimmed := strings.TrimSpace(id)
+	switch {
+	case trimmed == "":
+		return "empty"
+	case openAIResponseIDPattern.MatchString(trimmed):
+		return "response_id"
+	case openAIMessageIDPattern.MatchString(strings.ToLower(trimmed)):
+		return "message_id"
+	default:
+		return "unknown"
+	}
+}
+
+func isOpenAIPreviousResponseIDLikelyMessageID(id string) bool {
+	return classifyOpenAIPreviousResponseIDKind(id) == "message_id"
+}
+
 func normalizeJSONForCompareOrRaw(raw []byte) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	var decoded any
@@ -1613,11 +1945,21 @@ func captureResponsesEvent(capture *responsesWSBridgeTurnCapture, payload []byte
 	if err := json.Unmarshal(payload, &event); err != nil {
 		return
 	}
+	eventType, _ := event["type"].(string)
+	eventType = strings.TrimSpace(eventType)
 	if responseID, _ := event["response_id"].(string); strings.TrimSpace(responseID) != "" {
 		capture.ResponseID = strings.TrimSpace(responseID)
 	}
 	if response, ok := event["response"].(map[string]any); ok {
 		captureResponseObject(capture, response)
+	}
+	if capture.ResponseID == "" && hasResponsesWSTerminalEvent(eventType) {
+		if id, _ := event["id"].(string); strings.TrimSpace(id) != "" {
+			capture.ResponseID = strings.TrimSpace(id)
+		}
+	}
+	if hasResponsesWSTerminalEvent(eventType) {
+		capture.TerminalEventType = eventType
 	}
 	if item, ok := event["item"].(map[string]any); ok {
 		captureResponseItem(capture, item)
