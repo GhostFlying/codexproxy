@@ -521,7 +521,6 @@ func (p *ProxyServer) proxyForRoute(route compiledRoute) *httputil.ReverseProxy 
 		if !p.forwardAll {
 			req.Header = filterHeaders(req.Header, p.forwardHeaders)
 		}
-		stripHopByHopHeaders(req.Header)
 		applyAuthPolicy(req.Header, route)
 		stripConfiguredHeaders(req.Header, route.StripHeaders)
 		ensureResponsesV2RequestHeaders(req.Header, req.URL.Path)
@@ -593,6 +592,20 @@ type statusCapturingResponseWriter struct {
 func (w *statusCapturingResponseWriter) WriteHeader(status int) {
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusCapturingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("underlying ResponseWriter (%T) does not support hijacking", w.ResponseWriter)
+	}
+	return hj.Hijack()
+}
+
+func (w *statusCapturingResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func applyAuthPolicy(headers http.Header, route compiledRoute) {
